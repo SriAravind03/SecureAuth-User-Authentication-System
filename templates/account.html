@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ "Create account" if signup else "Sign in" }}</h1>
+<form method="post">
+  <input type="hidden" name="csrf" value="{{session.csrf}}">
+  <label>Email address<input type="email" name="email" value="{{ email or '' }}" autocomplete="username" maxlength="254" required></label>
+  <label>Password<input name="password" type="password" autocomplete="{{'new-password' if signup else 'current-password'}}" minlength="12" maxlength="128" required></label>
+  {% if signup %}<small>Use 12–128 characters. Choose a unique test password.</small>{% endif %}
+  <button>{{ "Create account" if signup else "Sign in" }} →</button>
+</form>
+<p><a href="{{ '/login' if signup else '/register' }}">{{ 'Sign in to an existing account' if signup else 'Create an account' }}</a></p>
+{% endblock %}

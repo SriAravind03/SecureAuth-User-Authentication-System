@@ -1,107 +1,103 @@
 import os
+import re
+import secrets
 import sqlite3
-from flask import Flask, render_template, request, redirect, url_for, session, flash
-from database import get_db_connection  # Import database connection function
+from datetime import timedelta
+from pathlib import Path
 
-# Initialize Flask app
-app = Flask(__name__)
+from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
 
-# Secret key for session management
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'your_secret_key')
-
-# ========================
-#        ROUTES
-# ========================
-
-# Home Page
-@app.route('/')
-def index():
-    return render_template('index.html')
+from database import close_db, get_db_connection, init_db
 
 
-# Register Route
-@app.route('/register', methods=['GET', 'POST'])
-def register():
-    if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
+def create_app(config=None):
+    app = Flask(__name__, instance_relative_config=True)
+    app.config.update(
+        SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
+        DATABASE=str(Path(app.instance_path) / "accounts.sqlite3"),
+        SESSION_COOKIE_NAME="secureauth",
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_HTTPONLY=True,
+        PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+        MAX_CONTENT_LENGTH=16384,
+    )
+    app.config.update(config or {})
+    Path(app.config["DATABASE"]).parent.mkdir(parents=True, exist_ok=True)
+    app.teardown_appcontext(close_db)
+    with app.app_context():
+        init_db()
+    placeholder_hash = generate_password_hash(secrets.token_hex(24))
 
-        if not email or not password:
-            flash('Email and password are required!', 'danger')
-            return redirect(url_for('register'))
+    @app.before_request
+    def validate_form():
+        if request.method == "POST":
+            token = session.get("csrf")
+            if not token or not secrets.compare_digest(token.encode(), request.form.get("csrf", "").encode()):
+                abort(400, "Form expired. Reload the page and try again.")
+        session.setdefault("csrf", secrets.token_urlsafe(32))
 
-        try:
-            with get_db_connection() as conn:
-                c = conn.cursor()
-                
-                # Check if user already exists
-                c.execute('SELECT * FROM users WHERE email = ?', (email,))
-                existing_user = c.fetchone()
+    @app.after_request
+    def private_pages(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+        return response
 
-                if existing_user:
-                    flash('Email already registered. Please log in.', 'danger')
-                    return redirect(url_for('login'))
+    @app.get("/")
+    def index():
+        return render_template("index.html")
 
-                # Insert new user (Plaintext password - NOT recommended for real applications)
-                c.execute('INSERT INTO users (email, password) VALUES (?, ?)', (email, password))
-                conn.commit()
-
-            flash('Registration successful! Please log in.', 'success')
-            return redirect(url_for('login'))
-        except sqlite3.Error as e:
-            flash(f'Database error: {e}', 'danger')
-
-    return render_template('register.html')
-
-
-# Login Route
-@app.route('/login', methods=['GET', 'POST'])
-def login():
-    if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
-
-        if not email or not password:
-            flash('Email and password are required!', 'danger')
-            return redirect(url_for('login'))
-
-        try:
-            with get_db_connection() as conn:
-                c = conn.cursor()
-                c.execute('SELECT * FROM users WHERE email = ? AND password = ?', (email, password))
-                user = c.fetchone()
-
-            if user:
-                session['email'] = email
-                flash('Login successful!', 'success')
-                return redirect(url_for('dashboard'))
+    @app.route("/register", methods=["GET", "POST"])
+    @app.route("/login", methods=["GET", "POST"])
+    def account():
+        signup = request.path == "/register"
+        if request.method == "GET":
+            return render_template("account.html", signup=signup)
+        email = request.form.get("email", "").strip().casefold()
+        password = request.form.get("password", "")
+        if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            flash("Enter a valid email address.")
+        elif not 12 <= len(password) <= 128:
+            flash("Use a password with 12 to 128 characters.")
+        else:
+            db = get_db_connection()
+            if signup:
+                try:
+                    with db:
+                        db.execute("INSERT INTO accounts(email, password_hash) VALUES (?, ?)",
+                                   (email, generate_password_hash(password)))
+                except sqlite3.IntegrityError:
+                    flash("Unable to create this account. Try signing in.")
+                else:
+                    flash("Account created. Sign in to continue.")
+                    return redirect("/login", code=303)
             else:
-                flash('Invalid credentials. Please try again.', 'danger')
-        except sqlite3.Error as e:
-            flash(f'Database error: {e}', 'danger')
+                record = db.execute("SELECT id, password_hash FROM accounts WHERE email=?", (email,)).fetchone()
+                matches = check_password_hash(record["password_hash"] if record else placeholder_hash, password)
+                if record and matches:
+                    session.clear()
+                    session.permanent = True
+                    session["user_id"] = record["id"]
+                    return redirect(url_for("dashboard"), code=303)
+                flash("Email or password incorrect.")
+        return render_template("account.html", signup=signup, email=email), 400
 
-    return render_template('login.html')
+    @app.get("/dashboard")
+    def dashboard():
+        user = get_db_connection().execute(
+            "SELECT email, created_at FROM accounts WHERE id=?", (session.get("user_id"),)
+        ).fetchone()
+        if user is None:
+            return redirect("/login")
+        return render_template("dashboard.html", user=user)
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect("/", code=303)
+
+    return app
 
 
-# Dashboard (Requires Login)
-@app.route('/dashboard')
-def dashboard():
-    if 'email' not in session:
-        flash('You must log in first!', 'danger')
-        return redirect(url_for('login'))
-    return render_template('dashboard.html', email=session['email'])
-
-
-# Logout Route
-@app.route('/logout')
-def logout():
-    session.clear()
-    flash('Logged out successfully!', 'info')
-    return redirect(url_for('index'))
-
-
-# ========================
-#        RUN APP
-# ========================
-if __name__ == '__main__':
-    app.run(debug=True, port=5003)                         
+if __name__ == "__main__":
+    create_app().run(host="127.0.0.1", port=5003)
